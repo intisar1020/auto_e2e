@@ -3,12 +3,13 @@ from .flow_matching_planner import FlowMatchingPlanner
 from .bezier_planner import BezierPlanner
 from .gru_planner import GRUPlanner
 from .pad_query_planner import PadQueryPlanner
+from .query_planner import QueryPlanner
 
 PLANNER_REGISTRY = {
     "flow_matching": FlowMatchingPlanner,
     "bezier": BezierPlanner,
     "gru": GRUPlanner,
-    "query": PadQueryPlanner,
+    "query": QueryPlanner,
 }
 
 
@@ -48,6 +49,7 @@ __all__ = [
     "FlowMatchingPlanner",
     "GRUPlanner",
     "PadQueryPlanner",
+    "QueryPlanner",
     "BezierPlanner",
     "PLANNER_REGISTRY",
     "build_planner",

@@ -10,8 +10,8 @@ recipe while avoiding the packed WebDataset and Ray infrastructure:
   reconstructed with the same contracts used by production training;
 * the trajectory XY and route reconstruction objectives are reused;
 * GRU and query planners both start from freshly initialized planner weights;
-* the query planner is the PAD-derived implementation from
-  ``model_components.trajectory_planning.pad_query_planner``;
+* the query planner is the anchored multimodal implementation from
+  ``model_components.trajectory_planning.query_planner``;
 * only the planner architecture differs between the two runs.
 
 The local subset is useful for comparing planners, not for reproducing the full
@@ -59,7 +59,7 @@ from data_parsing.kit_scenes import KitScenesDataset  # noqa: E402
 from model_components.auto_e2e import AutoE2E  # noqa: E402
 from model_components.trajectory_planning import (  # noqa: E402
     GRUPlanner,
-    PadQueryPlanner,
+    QueryPlanner,
 )
 from model_components.view_fusion.projection import (  # noqa: E402
     PinholeProjection,
@@ -307,13 +307,11 @@ def _scene_split(
 def _build_anchor_controls(
     dataset: LocalKITScenesDataset,
     *,
-    num_proposals: int,
+    num_modes: int,
 ) -> torch.Tensor:
     """Choose representative expert control trajectories from the train split."""
-    if len(dataset) < num_proposals:
-        raise ValueError(
-            "the training split needs at least one sample per proposal anchor"
-        )
+    if len(dataset) < num_modes:
+        raise ValueError("the training split needs at least one sample per mode anchor")
     controls: list[torch.Tensor] = []
     trajectories: list[torch.Tensor] = []
     for index in range(len(dataset)):
@@ -333,7 +331,7 @@ def _build_anchor_controls(
     selected = [
         int((standardized - standardized.mean(dim=0)).square().sum(dim=1).argmin())
     ]
-    while len(selected) < num_proposals:
+    while len(selected) < num_modes:
         nearest = (
             torch.cdist(
                 standardized,
@@ -349,13 +347,13 @@ def _build_anchor_controls(
     for _ in range(20):
         labels = torch.cdist(standardized, centers).argmin(dim=1)
         updated: list[int] = []
-        for proposal in range(num_proposals):
+        for mode in range(num_modes):
             members = torch.nonzero(
-                labels == proposal,
+                labels == mode,
                 as_tuple=False,
             ).flatten()
             if members.numel() == 0:
-                updated.append(selected[proposal])
+                updated.append(selected[mode])
                 continue
             center = standardized[members].mean(dim=0)
             updated.append(
@@ -398,8 +396,7 @@ def _replace_planner(
     model: AutoE2E,
     planner_name: str,
     *,
-    num_proposals: int,
-    proposal_anchors: torch.Tensor | None,
+    anchors: torch.Tensor | None,
     pc_range: Sequence[float],
 ) -> None:
     if planner_name == "gru":
@@ -412,17 +409,18 @@ def _replace_planner(
             visual_history_dim=896,
         )
     elif planner_name == "query":
-        planner = PadQueryPlanner(
+        if anchors is None:
+            raise ValueError("query planner requires anchors")
+        planner = QueryPlanner(
+            controls_anchors=anchors,
             embed_dim=256,
             num_timesteps=64,
             num_signals=2,
-            num_proposals=num_proposals,
-            num_refinement_steps=4,
-            num_bev_points=8,
-            num_heads=8,
+            num_points=8,
             egomotion_dim=256,
             visual_history_dim=896,
-            proposal_anchors=proposal_anchors,
+            num_layers=2,
+            num_heads=8,
             pc_range=pc_range,
         )
     else:
@@ -551,7 +549,7 @@ def _train_one_epoch(
     gradient_accumulation: int,
     grad_clip: float,
     precision: str,
-    query_loss_weight: float,
+    mode_loss_weight: float,
     log_every: int,
     steps_per_epoch: int,
     max_steps: int,
@@ -579,32 +577,18 @@ def _train_one_epoch(
             )
             terms = objective(controls, auxiliary, batch)
             loss = terms["total"]
-            query_loss = controls.new_zeros(())
-            query_proposal_loss = controls.new_zeros(())
-            query_score_loss = controls.new_zeros(())
-            query_diversity_loss = controls.new_zeros(())
+            mode_loss = controls.new_zeros(())
             planner = model.Reactive_E2E.TrajectoryPlanner
-            if isinstance(planner, PadQueryPlanner):
-                if not torch.is_tensor(planner.last_aux_loss):
-                    raise RuntimeError(
-                        "PAD query planner did not produce auxiliary loss"
-                    )
-                query_loss = planner.last_aux_loss
-                if torch.is_tensor(planner.last_proposal_loss):
-                    query_proposal_loss = planner.last_proposal_loss
-                if torch.is_tensor(planner.last_score_loss):
-                    query_score_loss = planner.last_score_loss
-                if torch.is_tensor(planner.last_diversity_loss):
-                    query_diversity_loss = planner.last_diversity_loss
-                loss = loss + query_loss_weight * query_loss
+            if isinstance(planner, QueryPlanner):
+                if not torch.is_tensor(planner.last_mode_loss):
+                    raise RuntimeError("query planner did not produce mode loss")
+                mode_loss = planner.last_mode_loss
+                loss = loss + mode_loss_weight * mode_loss
         (loss / gradient_accumulation).backward()
         totals["loss"] += float(loss.detach())
         totals["trajectory"] += float(terms["trajectory"].detach())
         totals["route"] += float(terms["route_reconstruction"].detach())
-        totals["query"] += float(query_loss.detach())
-        totals["query_proposal"] += float(query_proposal_loss.detach())
-        totals["query_score"] += float(query_score_loss.detach())
-        totals["query_diversity"] += float(query_diversity_loss.detach())
+        totals["mode"] += float(mode_loss.detach())
         micro_steps += 1
         samples_seen += int(batch["visual_tiles"].shape[0])
 
@@ -629,10 +613,7 @@ def _train_one_epoch(
                 f"step={completed_steps} "
                 f"loss={totals['loss'] / micro_steps:.5f} "
                 f"route={totals['route'] / micro_steps:.5f} "
-                f"query={totals['query'] / micro_steps:.5f} "
-                f"proposal={totals['query_proposal'] / micro_steps:.5f} "
-                f"score={totals['query_score'] / micro_steps:.5f} "
-                f"diversity={totals['query_diversity'] / micro_steps:.5f} "
+                f"mode={totals['mode'] / micro_steps:.5f} "
                 f"samples/s={samples_seen / max(elapsed, 1e-6):.3f}",
                 flush=True,
             )
@@ -678,7 +659,7 @@ def _validate(
 ) -> dict[str, Any]:
     model.eval()
     records: list[dict[str, Any]] = []
-    proposal_histogram: Counter[int] = Counter()
+    mode_histogram: Counter[int] = Counter()
     for raw_batch in loader:
         batch = _move_batch(raw_batch, device)
         with torch.autocast(
@@ -704,13 +685,12 @@ def _validate(
             dim=-1,
         )
         planner = model.Reactive_E2E.TrajectoryPlanner
-        if isinstance(planner, PadQueryPlanner):
-            if planner.last_selected_proposal is not None:
-                proposal_histogram.update(
-                    int(value)
-                    for value in planner.last_selected_proposal.cpu().tolist()
+        if isinstance(planner, QueryPlanner):
+            if planner.last_selected_mode is not None:
+                mode_histogram.update(
+                    int(value) for value in planner.last_selected_mode.cpu().tolist()
                 )
-            candidate_xy = planner.last_proposal_xy
+            candidate_xy = planner.last_mode_xy
         else:
             candidate_xy = None
 
@@ -772,8 +752,8 @@ def _validate(
     ]
     if min_ade:
         metrics["min_ade_6p4s_m"] = _mean(min_ade)
-        metrics["proposal_selection_histogram"] = {
-            str(key): value for key, value in sorted(proposal_histogram.items())
+        metrics["mode_selection_histogram"] = {
+            str(key): value for key, value in sorted(mode_histogram.items())
         }
 
     by_scene: dict[str, list[dict[str, Any]]] = defaultdict(list)
@@ -883,18 +863,8 @@ def _parse_args() -> argparse.Namespace:
     parser.add_argument("--grad-clip", type=float, default=1.0)
     parser.add_argument("--precision", choices=("bf16", "fp32"), default="bf16")
     parser.add_argument("--seed", type=int, default=149)
-    parser.add_argument("--num-proposals", type=int, default=16)
-    parser.add_argument(
-        "--anchor-mode",
-        choices=("soft", "learned"),
-        default="soft",
-        help=(
-            "soft initializes query proposals from training-trajectory "
-            "medoids with learned residual refinement; learned uses only the "
-            "PAD query bank."
-        ),
-    )
-    parser.add_argument("--query-loss-weight", type=float, default=1.0)
+    parser.add_argument("--num-modes", type=int, default=8)
+    parser.add_argument("--mode-loss-weight", type=float, default=0.1)
     parser.add_argument(
         "--train-limit",
         type=int,
@@ -981,15 +951,15 @@ def main() -> None:
         f"validation={len(validation_dataset)}"
     )
 
-    proposal_anchors = None
-    if args.planner == "query" and args.anchor_mode == "soft":
-        proposal_anchors = _build_anchor_controls(
+    anchors = None
+    if args.planner == "query":
+        anchors = _build_anchor_controls(
             train_dataset,
-            num_proposals=args.num_proposals,
+            num_modes=args.num_modes,
         )
         print(
-            f"Built {proposal_anchors.shape[0]} soft trajectory anchors "
-            f"with shape {tuple(proposal_anchors.shape)}"
+            f"Built {anchors.shape[0]} trajectory anchors "
+            f"with shape {tuple(anchors.shape)}"
         )
     # Data/model setup above does not define the architecture comparison.
     # Reseed before creating the fresh planner so both planner runs begin from
@@ -999,8 +969,7 @@ def main() -> None:
         _replace_planner(
             model,
             args.planner,
-            num_proposals=args.num_proposals,
-            proposal_anchors=proposal_anchors,
+            anchors=anchors,
             pc_range=pc_range,
         )
         model.Reactive_E2E.TrajectoryPlanner.to(device)
@@ -1080,9 +1049,8 @@ def main() -> None:
         "grad_clip": args.grad_clip,
         "precision": args.precision,
         "seed": args.seed,
-        "num_proposals": args.num_proposals,
-        "anchor_mode": args.anchor_mode,
-        "query_loss_weight": args.query_loss_weight,
+        "num_modes": args.num_modes,
+        "mode_loss_weight": args.mode_loss_weight,
         "checkpoint_architecture": checkpoint_config["model_architecture_version"],
         "trainable_parameter_count": sum(
             parameter.numel() for parameter in trainable_parameters
@@ -1129,7 +1097,7 @@ def main() -> None:
             gradient_accumulation=args.gradient_accumulation,
             grad_clip=args.grad_clip,
             precision=args.precision,
-            query_loss_weight=args.query_loss_weight,
+            mode_loss_weight=args.mode_loss_weight,
             log_every=args.log_every,
             steps_per_epoch=args.steps_per_epoch,
             max_steps=args.max_steps,

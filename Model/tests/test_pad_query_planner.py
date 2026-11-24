@@ -1,14 +1,10 @@
-"""Contract tests for the IPA-D/PAD-derived trajectory query planner."""
+"""Contract tests for the experimental IPA-D/PAD-derived query planner."""
 
 from __future__ import annotations
 
 import torch
 
-from model_components.trajectory_planning import (
-    PLANNER_REGISTRY,
-    PadQueryPlanner,
-    build_planner,
-)
+from model_components.trajectory_planning import PadQueryPlanner
 from training.losses.control_rollout import integrate_controls_torch
 
 
@@ -63,20 +59,8 @@ def _target_xy(
     return xy, valid
 
 
-def test_query_planner_is_registered() -> None:
-    assert PLANNER_REGISTRY["query"] is PadQueryPlanner
-    planner = build_planner(
-        "query",
-        embed_dim=32,
-        num_timesteps=8,
-        num_proposals=4,
-        num_refinement_steps=3,
-        num_bev_points=4,
-        num_heads=4,
-        egomotion_dim=24,
-        visual_history_dim=40,
-        dropout=0.0,
-    )
+def test_pad_query_planner_remains_available_as_experiment() -> None:
+    planner = _planner()
     assert isinstance(planner, PadQueryPlanner)
 
 
